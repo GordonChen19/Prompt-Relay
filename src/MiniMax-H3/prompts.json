@@ -1,13 +1,13 @@
 {
   "mode": "gaussian",
-   "global_prompt": "A photorealistic cinematic family scene set in a cozy suburban home on a sunny morning, captured in one continuous handheld tracking shot without cuts.",
-    "local_prompts": [
-      "The camera follows a golden retriever approaching a busy breakfast table.",
-      "The dog stands on its hind legs, placing its front paws against the edge of the table next to a young schoolboy.",
-      "The boy gets up from the breakfast table, and the camera follows him as he picks up his school backpack.",
-      "The camera tracks the boy as he runs toward a waiting yellow school bus.",
-      "The camera turns around to reveal the golden retriever standing sadly in the front doorway, watching the school bus drive away."
-    ],
+  "global_prompt": "A cinematic sequence filmed in a single continuous shot, with fluid camera movement and no cuts or abrupt transitions.",
+  "local_prompts": [
+    "The camera tracks a young boy and girl running together in a sunny park.",
+    "The camera tilts upward from the children until the sky and white clouds completely fill the frame.",
+    "The camera tilts downward from the sky to reveal a boy and girl teenager walking together with school backpacks.",
+    "The camera tilts upward from the teenagers until the sky and white clouds completely fill the frame.",
+    "The camera tilts downward from the sky to reveal a male and female adult, wearing a black suit and white wedding dress while riding in a car."
+  ],
   "interval_expansion": 8
 }
 
