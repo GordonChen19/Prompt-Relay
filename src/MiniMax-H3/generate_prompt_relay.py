@@ -39,7 +39,15 @@ def parse_args(argv=None):
     )
     parser.add_argument("--num_inference_steps", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--query_chunk_size", type=int, default=128)
+    parser.add_argument(
+        "--query_chunk_size",
+        type=int,
+        default=128,
+        help=(
+            "Deprecated compatibility option; grouped attention does not "
+            "manually chunk queries"
+        ),
+    )
     parser.add_argument(
         "--ulysses_size",
         type=int,

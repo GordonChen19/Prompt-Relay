@@ -7,7 +7,9 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 
 from ..prompt_relay import build_temporal_penalty
-from .attention import flash_attention
+from . import attention as attention_ops
+
+flash_attention = attention_ops.flash_attention
 
 __all__ = ['WanModel']
 
@@ -20,18 +22,15 @@ def prompt_relay_attention(
     query_token_offset=0,
     chunk_size=128,
     temporal_penalty=None,
+    context_lens=None,
 ):
-    """Compute cross-attention with temporal penalties on local-prompt tokens."""
+    """Use FlashAttention and merge segment-penalized groups by their LSEs."""
 
     if type(chunk_size) is not int or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
 
-    q = q.transpose(1, 2)
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
-
-    batch_size, num_heads, query_length, head_dim = q.shape
-    context_length = k.shape[2]
+    batch_size, query_length, num_heads, head_dim = q.shape
+    context_length = k.shape[1]
     scale = 1.0 / math.sqrt(head_dim)
     if temporal_penalty is None:
         temporal_penalty = build_temporal_penalty(
@@ -48,23 +47,124 @@ def prompt_relay_attention(
             f"{tuple(temporal_penalty.shape)}"
         )
 
-    output = torch.empty(
-        batch_size,
-        num_heads,
-        query_length,
-        head_dim,
-        device=q.device,
-        dtype=q.dtype,
+    # build_temporal_penalty assigns keys in segment order, so if a malformed
+    # input overlaps segments, the last segment owns that token just as before.
+    key_segment = {}
+    for segment_index, segment in enumerate(segments):
+        for token_index in segment.token_indices:
+            key_segment[token_index] = segment_index
+    local_key_indices = sorted(key_segment)
+    local_key_indices = torch.as_tensor(
+        local_key_indices, device=q.device, dtype=torch.long
     )
-    transposed_k = k.transpose(-2, -1)
-    for start in range(0, query_length, chunk_size):
-        end = min(start + chunk_size, query_length)
-        logits = torch.matmul(q[:, :, start:end], transposed_k) * scale
-        logits = logits.float() - temporal_penalty[start:end][None, None]
-        attention = torch.softmax(logits, dim=-1).to(v.dtype)
-        output[:, :, start:end] = torch.matmul(attention, v)
+    if local_key_indices.numel() == 0:
+        raise ValueError("Prompt Relay segments contain no local text keys")
+    if int(local_key_indices.min()) < 0 or int(local_key_indices.max()) >= context_length:
+        raise ValueError("A Prompt Relay token index is outside the text context")
 
-    return output.transpose(1, 2)
+    # Keep the previous exact chunked implementation as a fallback when
+    # FlashAttention is unavailable. The normal path below uses FlashAttention
+    # for every key group and does not manually chunk queries.
+    if not (
+        getattr(attention_ops, "FLASH_ATTN_2_AVAILABLE", False)
+        or getattr(attention_ops, "FLASH_ATTN_3_AVAILABLE", False)
+    ):
+        qh, kh, vh = (tensor.transpose(1, 2) for tensor in (q, k, v))
+        output = torch.empty_like(qh)
+        for start in range(0, query_length, chunk_size):
+            end = min(start + chunk_size, query_length)
+            logits = torch.matmul(qh[:, :, start:end], kh.transpose(-2, -1)) * scale
+            logits = logits.float() - temporal_penalty[start:end][None, None]
+            if context_lens is not None:
+                key_valid = torch.arange(context_length, device=q.device)[None, :] < context_lens.to(q.device)[:, None]
+                logits = logits.masked_fill(~key_valid[:, None, None, :], -torch.inf)
+            probabilities = torch.softmax(logits, dim=-1).to(vh.dtype)
+            output[:, :, start:end] = torch.matmul(probabilities, vh)
+        return output.transpose(1, 2)
+
+    local_mask = torch.zeros(context_length, device=q.device, dtype=torch.bool)
+    local_mask[local_key_indices] = True
+    unpenalized_indices = (~local_mask).nonzero().flatten()
+    segment_key_indices = {
+        segment_index: torch.as_tensor(
+            [
+                index
+                for index in segment.token_indices
+                if key_segment[index] == segment_index
+            ],
+            device=q.device,
+            dtype=torch.long,
+        )
+        for segment_index, segment in enumerate(segments)
+    }
+    if context_lens is None:
+        unpenalized_lens = None
+    else:
+        context_lens = context_lens.to(device=q.device, dtype=torch.long)
+        if context_lens.shape != (batch_size,):
+            raise ValueError("context_lens must contain one length per batch row")
+        if torch.any(local_key_indices[None, :] >= context_lens[:, None]):
+            raise ValueError("A Prompt Relay local token falls outside context_lens")
+        unpenalized_lens = (
+            unpenalized_indices[None, :] < context_lens[:, None]
+        ).sum(dim=-1, dtype=torch.int32)
+
+    running_output = torch.zeros_like(q)
+    running_lse = torch.full(
+        (batch_size, query_length, num_heads),
+        -torch.inf,
+        device=q.device,
+        dtype=torch.float32,
+    )
+
+    def merge_group(group_key_indices, *, penalty=None):
+        nonlocal running_output, running_lse
+        if group_key_indices.numel() == 0:
+            return
+        group_k_lens = None
+        if context_lens is not None:
+            group_k_lens = (
+                group_key_indices[None, :] < context_lens[:, None]
+            ).sum(dim=-1, dtype=torch.int32)
+        group_output, group_lse = flash_attention(
+            q,
+            k[:, group_key_indices],
+            v[:, group_key_indices],
+            k_lens=group_k_lens,
+            return_lse=True,
+        )
+        group_lse = group_lse.float()
+        if penalty is not None:
+            group_lse = group_lse - penalty[None, :, None]
+
+        joint_lse = torch.logaddexp(running_lse, group_lse)
+        old_weight = torch.exp(running_lse - joint_lse).unsqueeze(-1)
+        group_weight = torch.exp(group_lse - joint_lse).unsqueeze(-1)
+        running_output = (
+            running_output.float() * old_weight
+            + group_output.float() * group_weight
+        ).to(q.dtype)
+        running_lse = joint_lse
+
+    merge_group(unpenalized_indices)
+    for segment_index, segment in enumerate(segments):
+        group_indices = segment_key_indices[segment_index]
+        if group_indices.numel() == 0:
+            continue
+        # A single LSE shift is exact only when the penalty is constant across
+        # all keys in the segment for each query. Enforce that for supplied
+        # precomputed penalties too.
+        group_penalties = temporal_penalty[:, group_indices]
+        penalty = group_penalties[:, 0]
+        if not torch.equal(
+            group_penalties, penalty[:, None].expand_as(group_penalties)
+        ):
+            raise ValueError(
+                "Temporal penalties must be constant across each prompt segment"
+            )
+        merge_group(group_indices, penalty=penalty)
+
+    return running_output
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -255,6 +355,7 @@ class WanCrossAttention(WanSelfAttention):
                 query_token_offset=query_token_offset,
                 chunk_size=prompt_relay_query_chunk_size,
                 temporal_penalty=prompt_relay_temporal_penalty,
+                context_lens=context_lens,
             )
 
         # output

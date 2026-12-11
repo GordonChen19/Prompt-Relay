@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 try:
     import torch
@@ -6,9 +7,9 @@ try:
 except ModuleNotFoundError as error:
     raise unittest.SkipTest(f"PyTorch is required for attention tests: {error}")
 
+import h3_prompt_relay.attention as relay_attention_module
 from h3_prompt_relay.attention import (
     AttentionState,
-    _online_attention_update,
     _segment_costs,
     relay_attention,
     token_segment_ids,
@@ -25,14 +26,17 @@ class CharacterTokenizer:
         }
 
 
-def make_state(mode="hard"):
+def make_state(mode="hard", zero_penalty=False):
     config = PromptRelayConfig.from_mapping(
         {
             "global_prompt": "global",
             "local_prompts": ["first", "second"],
-            "frame_intervals": [[0, 3], [2, 4]],
+            "frame_intervals": (
+                [[0, 4], [0, 4]] if zero_penalty else [[0, 3], [2, 4]]
+            ),
             "mode": mode,
             "sigma": 1.0,
+            "interval_expansion": 0,
         }
     )
     return AttentionState(
@@ -46,36 +50,92 @@ def make_state(mode="hard"):
 
 
 class PromptRelayAttentionTests(unittest.TestCase):
-    def test_online_softmax_matches_full_attention(self):
-        torch.manual_seed(19)
-        query = torch.randn(1, 2, 5, 4)
-        key = torch.randn(1, 2, 7, 4)
-        value = torch.randn(1, 2, 7, 4)
-        bias = torch.randn(5, 7) * 0.2
-        running_max = torch.full((1, 2, 5, 1), -torch.inf)
-        running_sum = torch.zeros_like(running_max)
-        running_output = torch.zeros(1, 2, 5, 4)
+    @staticmethod
+    def dense_attention_with_lse(query, key, value):
+        query_heads = query.transpose(1, 2).float()
+        key_heads = key.transpose(1, 2).float()
+        value_heads = value.transpose(1, 2).float()
+        scores = torch.matmul(
+            query_heads, key_heads.transpose(-2, -1)
+        ) / query.shape[-1] ** 0.5
+        lse = torch.logsumexp(scores, dim=-1).transpose(1, 2)
+        output = torch.matmul(torch.softmax(scores, dim=-1), value_heads)
+        return output.transpose(1, 2).to(query.dtype), lse
 
-        for start, end in ((0, 3), (3, 7)):
-            running_max, running_sum, running_output = (
-                _online_attention_update(
-                    query,
-                    key[:, :, start:end],
-                    value[:, :, start:end],
-                    bias[:, start:end],
-                    running_max,
-                    running_sum,
-                    running_output,
-                )
-            )
-        actual = running_output / running_sum
-        expected = F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=bias[None, None],
+    @staticmethod
+    def dense_relay_reference(query, key, value, state):
+        device = query.device
+        sequence_length = query.shape[1]
+        frame_lookup = torch.full(
+            (sequence_length,), -1, device=device, dtype=torch.long
         )
-        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+        frame_lookup[state.video_rows.to(device)] = state.frame_ids.to(device)
+        segments = state.key_segment_ids.to(device)
+        video_queries = (frame_lookup >= 0).nonzero().flatten()
+        text_queries = (segments >= 0).nonzero().flatten()
+        video_keys = (frame_lookup >= 0).nonzero().flatten()
+        text_keys = (segments >= 0).nonzero().flatten()
+        bias = torch.zeros(
+            sequence_length, sequence_length, device=device, dtype=torch.float32
+        )
+        if len(video_queries):
+            costs = _segment_costs(
+                frame_lookup[video_queries], state.schedule, device=device
+            )
+            bias[video_queries[:, None], text_keys[None, :]] = -costs[
+                :, segments[text_keys]
+            ]
+        if len(text_queries):
+            costs = _segment_costs(
+                frame_lookup[video_keys], state.schedule, device=device
+            )[:, segments[text_queries]].transpose(0, 1)
+            bias[text_queries[:, None], video_keys[None, :]] = -costs
+        scores = torch.matmul(
+            query.float().transpose(1, 2),
+            key.float().transpose(1, 2).transpose(-2, -1),
+        ) / query.shape[-1] ** 0.5
+        probabilities = torch.softmax(scores + bias[None, None], dim=-1)
+        result = torch.matmul(probabilities, value.float().transpose(1, 2))
+        return result.transpose(1, 2).to(query.dtype)
+
+    def test_grouped_flash_lse_matches_dense_hard_soft_and_zero_penalties(self):
+        torch.manual_seed(29)
+        query, key, value = [torch.randn(1, 7, 2, 16) for _ in range(3)]
+        for mode, zero_penalty in (
+            ("hard", False),
+            ("gaussian", False),
+            ("hard", True),
+        ):
+            with self.subTest(mode=mode, zero_penalty=zero_penalty):
+                state = make_state(mode, zero_penalty=zero_penalty)
+                with mock.patch.object(
+                    relay_attention_module,
+                    "_torch_flash_attention_with_lse",
+                    side_effect=self.dense_attention_with_lse,
+                ):
+                    actual = relay_attention(
+                        query, key, value, state, query_chunk_size=2
+                    )
+                expected = self.dense_relay_reference(query, key, value, state)
+                torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA FlashAttention is unavailable")
+    def test_builtin_flash_grouping_matches_dense_attention_on_cuda(self):
+        torch.manual_seed(31)
+        query, key, value = [
+            torch.randn(1, 7, 2, 16, device="cuda", dtype=torch.float16) * 0.5
+            for _ in range(3)
+        ]
+        for mode, zero_penalty in (
+            ("hard", False),
+            ("gaussian", False),
+            ("hard", True),
+        ):
+            with self.subTest(mode=mode, zero_penalty=zero_penalty):
+                state = make_state(mode, zero_penalty=zero_penalty)
+                actual = relay_attention(query, key, value, state)
+                expected = self.dense_relay_reference(query, key, value, state)
+                torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
 
     def test_hard_overlap_enables_both_local_prompts(self):
         state = make_state("hard")
@@ -120,7 +180,7 @@ class PromptRelayAttentionTests(unittest.TestCase):
             value.transpose(1, 2),
         ).transpose(1, 2)
         torch.testing.assert_close(
-            actual[:, state.other_rows], native[:, state.other_rows]
+            actual[:, 4:5], native[:, 4:5]
         )
 
     def test_repeated_local_text_maps_to_distinct_token_rows(self):

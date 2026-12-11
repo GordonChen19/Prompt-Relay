@@ -7,9 +7,9 @@
 #
 # Issue: https://github.com/MiniMax-AI/MiniMax-H3/issues/3
 
-# Core deep-learning stack. torch is left at a recent stable major; pin
-# tighter if you need an exact CUDA build (e.g. torch==2.4.1+cu121).
-torch>=2.4.0
+# Prompt Relay uses PyTorch's built-in CUDA FlashAttention operator and its
+# per-row LSE output for exact split-key softmax merging.
+torch>=2.7.1
 
 # MiniMax-H3 was merged after diffusers 0.39.0. Pin the merge
 # commit so installs contain the H3 modular pipeline and remain reproducible.

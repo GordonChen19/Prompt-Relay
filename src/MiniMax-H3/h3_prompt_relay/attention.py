@@ -8,7 +8,6 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from .config import PromptRelayConfig, ResolvedPromptRelaySchedule, resolve_schedule
 
@@ -159,161 +158,67 @@ def _segment_costs(
     return torch.relu(distance - windows).square() / (2.0 * schedule.sigma**2)
 
 
-def _online_attention_update(
+def _torch_flash_attention_with_lse(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    bias: torch.Tensor | None,
-    running_max: torch.Tensor,
-    running_sum: torch.Tensor,
-    running_output: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Merge one K/V block into an exact float32 online softmax."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run PyTorch's FlashAttention kernel and return output plus per-row LSE."""
 
-    scores = torch.matmul(
-        query.float(), key.float().transpose(-2, -1)
-    ) / math.sqrt(query.shape[-1])
-    if bias is not None:
-        scores.add_(bias[None, None])
-    block_max = scores.amax(dim=-1, keepdim=True)
-    new_max = torch.maximum(running_max, block_max)
-    previous_scale = torch.exp(running_max - new_max)
-    probabilities = torch.exp(scores - new_max)
-    running_output = (
-        running_output * previous_scale
-        + torch.matmul(probabilities, value.float())
-    )
-    running_sum = (
-        running_sum * previous_scale
-        + probabilities.sum(dim=-1, keepdim=True)
-    )
-    return new_max, running_sum, running_output
+    if query.device.type != "cuda":
+        query_heads = query.float().transpose(1, 2)
+        key_heads = key.float().transpose(1, 2)
+        value_heads = value.float().transpose(1, 2)
+        scores = torch.matmul(
+            query_heads, key_heads.transpose(-2, -1)
+        ) / math.sqrt(query.shape[-1])
+        lse = torch.logsumexp(scores, dim=-1).transpose(1, 2)
+        output = torch.matmul(torch.softmax(scores, dim=-1), value_heads)
+        return output.transpose(1, 2).to(query.dtype), lse
 
+    try:
+        flash_attention = torch.ops.aten._scaled_dot_product_flash_attention.default
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Prompt Relay requires PyTorch's built-in FlashAttention operator; "
+            "install a supported PyTorch build with CUDA FlashAttention"
+        ) from exc
 
-def _streaming_distributed_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    *,
-    state: AttentionState,
-    group,
-    rank: int,
-    sizes: list[int],
-    row_offset: int,
-    query_chunk_size: int,
-    key_chunk_size: int = 2048,
-) -> torch.Tensor:
-    """Attend to global K/V by broadcasting bounded blocks rank by rank."""
-
-    device = query.device
-    batch, local_length, heads, head_dim = query.shape
-    q = query.transpose(1, 2)
-    running_max = torch.full(
-        (batch, heads, local_length, 1),
-        -torch.inf,
-        device=device,
-        dtype=torch.float32,
+    result = flash_attention(
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        value.transpose(1, 2),
+        dropout_p=0.0,
+        is_causal=False,
+        return_debug_mask=False,
+        scale=None,
     )
-    running_sum = torch.zeros_like(running_max)
-    running_output = torch.zeros(
-        batch,
-        heads,
-        local_length,
-        head_dim,
-        device=device,
-        dtype=torch.float32,
-    )
-
-    global_rows = torch.arange(
-        row_offset, row_offset + local_length, device=device
-    )
-    frame_lookup = torch.full(
-        (state.sequence_length,), -1, device=device, dtype=torch.long
-    )
-    frame_lookup[state.video_rows.to(device)] = state.frame_ids.to(device)
-    local_frame_ids = frame_lookup[global_rows]
-    video_rows = (local_frame_ids >= 0).nonzero().flatten()
-    query_costs = torch.zeros(
-        local_length,
-        len(state.schedule.intervals),
-        device=device,
-        dtype=torch.float32,
-    )
-    if video_rows.numel():
-        query_costs[video_rows] = _segment_costs(
-            local_frame_ids[video_rows], state.schedule, device=device
+    output, lse, *_ = result
+    output = output.transpose(1, 2)
+    lse = lse.transpose(1, 2)
+    if lse.shape != query.shape[:3]:
+        raise ValueError(
+            "PyTorch FlashAttention returned an unexpected LSE shape "
+            f"{tuple(lse.shape)} for queries shaped {tuple(query.shape)}"
         )
-    key_segment_ids = state.key_segment_ids.to(device)
-    source_offsets = [sum(sizes[:source]) for source in range(len(sizes))]
+    return output, lse.float()
 
-    for source, source_size in enumerate(sizes):
-        source_global_rank = (
-            dist.get_global_rank(group, source)
-            if hasattr(dist, "get_global_rank")
-            else source
-        )
-        for start in range(0, source_size, key_chunk_size):
-            block_length = min(key_chunk_size, source_size - start)
-            if source == rank:
-                key_value = torch.cat(
-                    (key[:, start : start + block_length],
-                     value[:, start : start + block_length]),
-                    dim=-1,
-                ).contiguous()
-            else:
-                key_value = torch.empty(
-                    batch,
-                    block_length,
-                    heads,
-                    head_dim * 2,
-                    device=device,
-                    dtype=key.dtype,
-                )
-            dist.broadcast(
-                key_value, src=source_global_rank, group=group
-            )
-            key_block, value_block = key_value.split(head_dim, dim=-1)
-            key_block = key_block.transpose(1, 2).float()
-            value_block = value_block.transpose(1, 2).float()
 
-            key_start = source_offsets[source] + start
-            segments = key_segment_ids[
-                key_start : key_start + block_length
-            ]
-            local_prompt_columns = (segments >= 0).nonzero().flatten()
+def _merge_attention_lse(
+    output_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    output_b: torch.Tensor,
+    lse_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Incrementally merge disjoint key groups using their softmax LSEs."""
 
-            for query_start in range(0, local_length, query_chunk_size):
-                query_end = min(query_start + query_chunk_size, local_length)
-                bias = None
-                if local_prompt_columns.numel():
-                    bias = torch.zeros(
-                        query_end - query_start,
-                        block_length,
-                        device=device,
-                        dtype=torch.float32,
-                    )
-                    bias[:, local_prompt_columns] = -query_costs[
-                        query_start:query_end,
-                        segments[local_prompt_columns],
-                    ]
-                selected = slice(query_start, query_end)
-                (
-                    running_max[:, :, selected],
-                    running_sum[:, :, selected],
-                    running_output[:, :, selected],
-                ) = _online_attention_update(
-                    q[:, :, selected],
-                    key_block,
-                    value_block,
-                    bias,
-                    running_max[:, :, selected],
-                    running_sum[:, :, selected],
-                    running_output[:, :, selected],
-                )
-            del key_value, key_block, value_block
-
-    output = running_output.div_(running_sum).to(query.dtype)
-    return output.transpose(1, 2)
+    log_z = torch.logaddexp(lse_a.float(), lse_b.float())
+    weight_a = torch.exp(lse_a.float() - log_z).unsqueeze(-1)
+    weight_b = torch.exp(lse_b.float() - log_z).unsqueeze(-1)
+    output = (
+        output_a.float() * weight_a + output_b.float() * weight_b
+    ).to(output_a.dtype)
+    return output, log_z
 
 
 def relay_attention(
@@ -324,7 +229,7 @@ def relay_attention(
     query_chunk_size: int = 128,
     parallel_config=None,
 ) -> torch.Tensor:
-    """Apply Prompt Relay only to generated-video-query/local-text-key logits."""
+    """Compute Relay branches inside one native Ulysses communication wrapper."""
 
     if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape:
         raise ValueError("Expected matching [B, L, H, D] Q/K/V tensors")
@@ -334,7 +239,7 @@ def relay_attention(
         raise ValueError("query_chunk_size must be a positive integer")
 
     device = query.device
-    row_offset = 0
+    reverse_ulysses = None
     if parallel_config is not None:
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError(
@@ -342,84 +247,133 @@ def relay_attention(
                 "torch.distributed process group"
             )
         cp_config = getattr(parallel_config, "context_parallel_config", None)
-        mesh = getattr(cp_config, "_flattened_mesh", None)
+        mesh = getattr(cp_config, "_ulysses_mesh", None)
         if cp_config is None or mesh is None:
             raise ValueError("Invalid Diffusers context-parallel configuration")
-        group = mesh.get_group()
-        rank = mesh.get_local_rank()
-        world_size = dist.get_world_size(group)
-
-        local_size = torch.tensor([query.shape[1]], device=device, dtype=torch.long)
-        gathered_sizes = [torch.empty_like(local_size) for _ in range(world_size)]
-        dist.all_gather(gathered_sizes, local_size, group=group)
-        sizes = [int(size.item()) for size in gathered_sizes]
-        row_offset = sum(sizes[:rank])
-        if sum(sizes) != state.sequence_length:
+        if not getattr(cp_config, "ulysses_anything", False):
             raise ValueError(
-                "Context-parallel packed rows do not match the H3 layout"
+                "Prompt Relay distributed attention requires "
+                "ContextParallelConfig(ulysses_anything=True)"
             )
+        if getattr(cp_config, "ring_degree", 1) != 1:
+            raise ValueError("Prompt Relay currently requires ring_degree=1")
 
-        return _streaming_distributed_attention(
-            query,
-            key,
-            value,
-            state=state,
-            group=group,
-            rank=rank,
-            sizes=sizes,
-            row_offset=row_offset,
-            query_chunk_size=query_chunk_size,
+        from diffusers.models.attention_dispatch import (
+            all_to_all_single_any_o_async,
+            all_to_all_single_any_qkv_async,
+            ulysses_anything_metadata,
         )
-    elif query.shape[1] != state.sequence_length:
-        raise ValueError("H3 Prompt Relay requires one complete packed request")
 
-    global_rows = torch.arange(
-        row_offset, row_offset + query.shape[1], device=device
-    )
-    global_video_rows = state.video_rows.to(device)
-    global_frame_ids = state.frame_ids.to(device)
+        group = mesh.get_group()
+        metadata = ulysses_anything_metadata(query)
+        # Keep the native Ulysses-Anything wrapper: one Q/K/V redistribution
+        # before all attention groups and one reverse redistribution afterward.
+        query_wait = all_to_all_single_any_qkv_async(query, group, **metadata)
+        key_wait = all_to_all_single_any_qkv_async(key, group, **metadata)
+        value_wait = all_to_all_single_any_qkv_async(value, group, **metadata)
+        query, key, value = query_wait(), key_wait(), value_wait()
+        reverse_ulysses = lambda result: all_to_all_single_any_o_async(
+            result, group, **metadata
+        )()
+
+    if query.shape[1] != state.sequence_length:
+        raise ValueError(
+            "Redistributed H3 rows do not match the complete packed sequence"
+        )
+
     frame_lookup = torch.full(
         (state.sequence_length,), -1, device=device, dtype=torch.long
     )
-    frame_lookup[global_video_rows] = global_frame_ids
-    local_frame_ids = frame_lookup[global_rows]
-    video_rows = (local_frame_ids >= 0).nonzero().flatten()
-    frame_ids = local_frame_ids[video_rows]
-    other_rows = (local_frame_ids < 0).nonzero().flatten()
+    frame_lookup[state.video_rows.to(device)] = state.frame_ids.to(device)
     key_segment_ids = state.key_segment_ids.to(device)
-    local_keys = (key_segment_ids >= 0).nonzero().flatten()
-    local_key_segments = key_segment_ids[local_keys]
-    costs = _segment_costs(frame_ids, state.schedule, device=device)
-
-    q, k, v = (tensor.transpose(1, 2) for tensor in (query, key, value))
+    video_queries = (frame_lookup >= 0).nonzero().flatten()
+    text_queries = (key_segment_ids >= 0).nonzero().flatten()
+    other_queries = ((frame_lookup < 0) & (key_segment_ids < 0)).nonzero().flatten()
+    video_keys = (frame_lookup >= 0).nonzero().flatten()
+    text_keys = (key_segment_ids >= 0).nonzero().flatten()
+    nonvideo_keys = frame_lookup < 0
+    nontext_keys = key_segment_ids < 0
     output = torch.empty_like(query)
-    max_bias = torch.finfo(query.dtype).max
 
-    for offset in range(0, len(video_rows), query_chunk_size):
-        selected = slice(offset, offset + query_chunk_size)
-        rows = video_rows[selected]
-        bias = torch.zeros(
-            len(rows), state.sequence_length, device=device, dtype=query.dtype
-        )
-        selected_costs = costs[selected][:, local_key_segments]
-        bias[:, local_keys] = -selected_costs.clamp(max=max_bias).to(query.dtype)
-        chunk = F.scaled_dot_product_attention(
-            q[:, :, rows],
-            k,
-            v,
-            attn_mask=bias[None, None],
-            dropout_p=0.0,
-            is_causal=False,
-        )
-        output[:, rows] = chunk.transpose(1, 2)
+    def padded_queries(indices):
+        selected = query[:, indices]
+        if selected.shape[1] == 0:
+            selected = query.new_zeros(1, 1, query.shape[2], query.shape[3])
+        return selected
 
-    for offset in range(0, len(other_rows), query_chunk_size):
-        rows = other_rows[offset:offset + query_chunk_size]
-        chunk = F.scaled_dot_product_attention(
-            q[:, :, rows], k, v, dropout_p=0.0, is_causal=False
+    # Video queries: start with the unpenalized keys, then merge one FlashAttention
+    # result per local-prompt segment. The penalty is constant across a segment's
+    # keys, so adjust only that group's LSE and keep its attention output intact.
+    video_query = padded_queries(video_queries)
+    running_video_output, running_video_lse = _torch_flash_attention_with_lse(
+        video_query, key[:, nontext_keys], value[:, nontext_keys]
+    )
+    text_key_segments = key_segment_ids[text_keys]
+    video_query_costs = _segment_costs(
+        frame_lookup[video_queries], state.schedule, device=device
+    )
+    prompt_segment_ids = torch.unique(text_key_segments).detach().cpu().tolist()
+    for segment_id in prompt_segment_ids:
+        segment_keys = text_keys[text_key_segments == segment_id]
+        group_output, group_lse = _torch_flash_attention_with_lse(
+            video_query, key[:, segment_keys], value[:, segment_keys]
         )
-        output[:, rows] = chunk.transpose(1, 2)
-    return output
+        adjusted_lse = group_lse - video_query_costs[:, segment_id][None, :, None]
+        running_video_output, running_video_lse = _merge_attention_lse(
+            running_video_output,
+            running_video_lse,
+            group_output,
+            adjusted_lse,
+        )
+        del group_output, group_lse, adjusted_lse
+    if len(video_queries):
+        output[:, video_queries] = running_video_output
+
+    # Local-text queries: start with all unpenalized non-video keys, then merge
+    # one FlashAttention result per latent-frame group. Frame penalties are
+    # constant across the keys in that frame, so only each group's LSE changes.
+    text_query = padded_queries(text_queries)
+    running_text_output, running_text_lse = _torch_flash_attention_with_lse(
+        text_query, key[:, nonvideo_keys], value[:, nonvideo_keys]
+    )
+    if len(text_queries):
+        text_query_segments = key_segment_ids[text_queries]
+        video_key_frames = frame_lookup[video_keys]
+        latent_frame_ids = (
+            torch.unique(video_key_frames).detach().cpu().tolist()
+        )
+        for frame_id in latent_frame_ids:
+            frame_keys = video_keys[video_key_frames == frame_id]
+            group_output, group_lse = _torch_flash_attention_with_lse(
+                text_query, key[:, frame_keys], value[:, frame_keys]
+            )
+            frame_cost = _segment_costs(
+                torch.tensor([frame_id], device=device),
+                state.schedule,
+                device=device,
+            )[0, text_query_segments]
+            adjusted_lse = group_lse - frame_cost[None, :, None]
+            running_text_output, running_text_lse = _merge_attention_lse(
+                running_text_output,
+                running_text_lse,
+                group_output,
+                adjusted_lse,
+            )
+            del group_output, group_lse, adjusted_lse, frame_cost
+        output[:, text_queries] = running_text_output[:, :len(text_queries)]
+
+    # Global text, audio, and other rows retain native attention over the full
+    # sequence. No branch uses manual query chunking.
+    from diffusers.models.attention_dispatch import dispatch_attention_fn
+
+    other_out = dispatch_attention_fn(
+        padded_queries(other_queries), key, value, dropout_p=0.0,
+        is_causal=False, backend="native",
+    )
+    if len(other_queries):
+        output[:, other_queries] = other_out[:, :len(other_queries)]
+
+    return reverse_ulysses(output) if reverse_ulysses is not None else output
 
 
 class MiniMaxH3PromptRelayAttnProcessor:

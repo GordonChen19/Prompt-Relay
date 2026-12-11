@@ -265,8 +265,9 @@ class WanT2V:
                 Validated Prompt Relay configuration. The deprecated
                 ``prompt_filepath`` argument remains available for direct callers.
             query_chunk_size (`int`, *optional*, defaults to 128):
-                Number of video query rows processed in each Prompt Relay
-                cross-attention chunk. Smaller values reduce peak memory.
+                Query chunk size used by the dense fallback when FlashAttention
+                is unavailable. The grouped FlashAttention path processes full
+                query sets without manual chunking.
 
         Returns:
             torch.Tensor:

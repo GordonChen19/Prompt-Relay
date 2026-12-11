@@ -5,9 +5,16 @@ MiniMax H3 Diffusers pipeline. It changes no model weights and requires no
 training.
 
 H3 uses packed joint attention rather than a dedicated text cross-attention
-layer. The integration therefore applies the Wan temporal penalty only to
-generated-video-query/local-text-key logits. Global text, audio, keyframes,
-references, and all non-video queries retain native attention.
+layer. The integration applies the Wan temporal penalty in both directions:
+generated-video queries are penalized when attending to local-text keys, and
+local-text queries are penalized when attending to generated-video keys. Both
+directions use the same segment/frame cost. Global text, audio, keyframes,
+references, and unrelated query/key pairs retain native attention. For relay
+queries, keys are split into penalized and unpenalized groups. PyTorch's
+built-in FlashAttention operator computes the unpenalized branch and returns
+its log-sum-exp (LSE); the custom branch computes only the penalized keys with
+the temporal bias. Their outputs are merged by LSE to recover the joint
+softmax exactly.
 
 ## Run
 
@@ -42,12 +49,11 @@ torchrun --standalone --nproc_per_node=4 generate_prompt_relay.py \
   --output_path outputs/h3_prompt_relay.mp4
 ```
 
-The packed sequence is divided across ranks. Prompt Relay keeps query rows local
-and streams bounded K/V blocks between ranks. Each block's relay penalty is
-evaluated in global row coordinates and merged through a float32 online
-softmax, so the result is mathematically equivalent to attention over the full
-K/V sequence without materializing that sequence on every GPU. After the
-distributed denoising loop, only rank 0 loads and runs the video/audio decoders;
+The packed sequence is divided across ranks. Each attention layer uses the
+native Diffusers Ulysses-Anything Q/K/V redistribution once, computes all
+Prompt Relay attention branches over the redistributed full sequence, then
+reverses the redistribution once for the output. After the distributed
+denoising loop, only rank 0 loads and runs the video/audio decoders;
 the other ranks wait at the final barrier. Only rank 0 writes the video and
 metadata. CPU offload reserves 12 GB by default for attention and VAE decoding;
 override this with `--memory_reserve_margin` if needed.
@@ -118,8 +124,17 @@ requested output length.
   `enable_prompt_relay(pipe)`.
 - The included CLI exposes T2VA and first/last-frame conditioning.
 - Multi-GPU context parallelism is supported through `torchrun` and
-  `--ulysses_size`. The custom relay processor uses exact streaming K/V
-  attention rather than Diffusers' native Ulysses kernel because the
-  frame-dependent additive relay bias is query-specific.
+  `--ulysses_size`. The runner enables `ulysses_anything=True` for uneven local
+  sequence partitions. Per attention layer, the pinned Diffusers Ulysses-
+  Anything helpers redistribute Q/K/V once and reverse the output once. In
+  between, PyTorch's built-in FlashAttention operator computes ordinary
+  attention separately for the unpenalized keys and each penalized key group.
+  The group's temporal penalty is subtracted from its LSE, then group outputs
+  are merged incrementally using the adjusted LSEs. This recovers the joint
+  softmax without a custom dense biased-attention kernel. Global text, audio,
+  and other queries use the native backend on the full sequence. The legacy
+  `--query_chunk_size` argument remains accepted for command compatibility but
+  no longer controls attention; query sets are not manually chunked. No
+  external `flash-attn` package is required.
 - Prompt Relay is installed only for the denoising invocation and the original
   attention processors are restored afterward, including after exceptions.

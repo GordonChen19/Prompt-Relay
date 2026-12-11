@@ -35,6 +35,7 @@ def flash_attention(
     deterministic=False,
     dtype=torch.bfloat16,
     version=None,
+    return_lse=False,
 ):
     """
     q:              [B, Lq, Nq, C1].
@@ -55,6 +56,7 @@ def flash_attention(
 
     # params
     b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype
+    unpadded_queries = q_lens is None
 
     def half(x):
         return x if x.dtype in half_dtypes else x.to(dtype)
@@ -85,6 +87,9 @@ def flash_attention(
     if q_scale is not None:
         q = q * q_scale
 
+    if return_lse and not unpadded_queries:
+        raise ValueError("return_lse currently requires unpadded queries")
+
     if version is not None and version == 3 and not FLASH_ATTN_3_AVAILABLE:
         warnings.warn(
             'Flash attention 3 is not available, use flash attention 2 instead.'
@@ -93,7 +98,7 @@ def flash_attention(
     # apply attention
     if (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE:
         # Note: dropout_p, window_size are not supported in FA3 now.
-        x = flash_attn_interface.flash_attn_varlen_func(
+        result = flash_attn_interface.flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
@@ -107,10 +112,11 @@ def flash_attention(
             max_seqlen_k=lk,
             softmax_scale=softmax_scale,
             causal=causal,
-            deterministic=deterministic)[0].unflatten(0, (b, lq))
+            deterministic=deterministic,
+            return_attn_probs=return_lse)
     else:
         assert FLASH_ATTN_2_AVAILABLE
-        x = flash_attn.flash_attn_varlen_func(
+        result = flash_attn.flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
@@ -124,7 +130,16 @@ def flash_attention(
             softmax_scale=softmax_scale,
             causal=causal,
             window_size=window_size,
-            deterministic=deterministic).unflatten(0, (b, lq))
+            deterministic=deterministic,
+            return_attn_probs=return_lse)
+
+    if return_lse:
+        x, lse, *_ = result
+        # Varlen FlashAttention returns LSE as [heads, total_queries].
+        lse = lse.reshape(q.shape[1], b, lq).permute(1, 2, 0)
+        return x.unflatten(0, (b, lq)).type(out_dtype), lse.float()
+    x = result[0] if isinstance(result, tuple) else result
+    x = x.unflatten(0, (b, lq))
 
     # output
     return x.type(out_dtype)

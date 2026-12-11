@@ -237,8 +237,8 @@ def _parse_args():
         type=int,
         default=128,
         help=(
-            "Prompt Relay cross-attention query rows processed per chunk. "
-            "Smaller values use less peak memory but are slower."
+            "Query chunk size for the dense fallback when FlashAttention is "
+            "unavailable; grouped FlashAttention processes full query sets."
         ),
     )
     parser.add_argument(
