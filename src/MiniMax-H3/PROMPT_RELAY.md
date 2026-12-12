@@ -91,23 +91,24 @@ from the boundary image; provide both to request an explicit canvas.
 | `local_prompts` | yes | One local event description per schedule entry. |
 | `mode` | no | `gaussian` (default) or `hard`. |
 | `sigma` | no | Gaussian falloff, default `0.932`. |
-| `interval_expansion` | no | Expand every resolved interval by this many internal frames on both sides, clamped to the timeline; default `2`. |
+| `inner_window_offset` | no | Subtracted from the Gaussian zero-penalty window radius; non-negative integer, default `0`. |
 | `segment_lengths` | no | Consecutive internal-frame lengths; must cover the complete timeline. |
 | `frame_intervals` | no | Independent half-open `[start, end)` internal-frame intervals. Overlap and gaps are allowed. |
 
 `segment_lengths` and `frame_intervals` are mutually exclusive. If neither is
 provided, the implementation uses the same ceil-based consecutive allocation as
-the Wan port. After resolving those base intervals, an indicated `[x, y)` is
-expanded to `[max(0, x-h), min(internal_frames, y+h))`, where `h` is
-`interval_expansion`. Set it to `0` to recover the unexpanded schedule.
+the Wan port. Resolved intervals are used as specified, without expansion.
 
 In Gaussian mode, each interval uses the Wan definitions:
 
 ```text
 midpoint = (start + end) // 2
-window   = (end - start) // 2 - 2
+window   = (end - start) // 2 - inner_window_offset
 cost     = relu(abs(frame - midpoint) - window)^2 / (2 sigma^2)
 ```
+
+Set `inner_window_offset` to `2` to recover the previous two-frame window
+shrinkage. It has no effect in hard mode.
 
 In hard mode, local text tokens are available only for frames satisfying
 `start <= frame < end`. With overlapping intervals, multiple local prompts are

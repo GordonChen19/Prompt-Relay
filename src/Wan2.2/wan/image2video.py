@@ -244,7 +244,6 @@ class WanI2V:
         offload_model=True,
         prompt_relay_config=None,
         prompt_filepath=None,
-        query_chunk_size=128,
     ):
         """Generate ordinary first-frame I2V with optional Prompt Relay text."""
 
@@ -256,8 +255,6 @@ class WanI2V:
             prompt_relay_config, PromptRelayConfig
         ):
             raise TypeError("prompt_relay_config must be a PromptRelayConfig")
-        if type(query_chunk_size) is not int or query_chunk_size <= 0:
-            raise ValueError("query_chunk_size must be a positive integer")
         temporal_stride = self.vae_stride[0]
         if (
             isinstance(frame_num, bool)
@@ -445,7 +442,6 @@ class WanI2V:
                     t=timestep,
                     context=[contexts[0]],
                     prompt_relay_segments=main_relay,
-                    prompt_relay_query_chunk_size=query_chunk_size,
                     **common,
                 )[0]
                 unconditional = model(

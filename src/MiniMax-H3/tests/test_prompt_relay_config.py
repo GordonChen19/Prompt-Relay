@@ -24,8 +24,7 @@ class PromptRelayConfigTests(unittest.TestCase):
         self.assertEqual(config.full_prompt, "Global First Second")
         self.assertEqual(config.mode, "gaussian")
         self.assertEqual(config.sigma, 0.932)
-        self.assertEqual(config.interval_expansion, 2)
-        self.assertEqual(config.frame_intervals(8), ((0, 8), (1, 8)))
+        self.assertEqual(config.frame_intervals(8), ((0, 7), (3, 8)))
 
     def test_automatic_intervals_keep_wan_ceil_allocation(self):
         config = PromptRelayConfig.from_mapping(
@@ -57,25 +56,23 @@ class PromptRelayConfigTests(unittest.TestCase):
                 "global_prompt": "Global",
                 "local_prompts": ["one", "two", "three"],
                 "frame_intervals": intervals,
-                "interval_expansion": 0,
             }
         )
         self.assertEqual(config.frame_intervals(21), tuple(map(tuple, intervals)))
 
-    def test_interval_expansion_is_configurable_and_clamped(self):
+    def test_explicit_intervals_are_used_without_expansion(self):
         config = PromptRelayConfig.from_mapping(
             {
                 "global_prompt": "Global",
                 "local_prompts": ["one", "two", "three"],
                 "frame_intervals": [[0, 8], [8, 14], [14, 21]],
-                "interval_expansion": 3,
             }
         )
         self.assertEqual(
             config.frame_intervals(21),
-            ((0, 11), (5, 17), (11, 21)),
+            ((0, 8), (8, 14), (14, 21)),
         )
-        self.assertEqual(config.to_mapping()["interval_expansion"], 3)
+        self.assertNotIn("interval_expansion", config.to_mapping())
 
     def test_lengths_and_intervals_are_mutually_exclusive(self):
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
@@ -98,7 +95,7 @@ class PromptRelayConfigTests(unittest.TestCase):
         )
         schedule = resolve_schedule(gaussian, 8)
         self.assertEqual(schedule.midpoints, (4,))
-        self.assertEqual(schedule.inner_windows, (2,))
+        self.assertEqual(schedule.inner_windows, (4,))
         self.assertEqual(schedule.mode, "gaussian")
 
         hard = PromptRelayConfig.from_mapping(
@@ -111,6 +108,19 @@ class PromptRelayConfigTests(unittest.TestCase):
         )
         self.assertEqual(resolve_schedule(hard, 8).mode, "hard")
 
+    def test_inner_window_offset_is_configurable(self):
+        config = PromptRelayConfig.from_mapping(
+            {
+                "global_prompt": "Global",
+                "local_prompts": ["one"],
+                "frame_intervals": [[0, 8]],
+                "inner_window_offset": 2,
+            }
+        )
+        schedule = resolve_schedule(config, 8)
+        self.assertEqual(schedule.inner_windows, (2,))
+        self.assertEqual(config.to_mapping()["inner_window_offset"], 2)
+
     def test_invalid_intervals_and_modes_are_rejected(self):
         invalid = (
             {"frame_intervals": [[0, 0]]},
@@ -119,9 +129,9 @@ class PromptRelayConfigTests(unittest.TestCase):
             {"frame_intervals": [[False, 2]]},
             {"mode": "sharp"},
             {"sigma": 0},
-            {"interval_expansion": -1},
-            {"interval_expansion": 1.5},
-            {"interval_expansion": True},
+            {"inner_window_offset": -1},
+            {"inner_window_offset": 1.5},
+            {"inner_window_offset": True},
         )
         for changes in invalid:
             with self.subTest(changes=changes), self.assertRaises(ValueError):

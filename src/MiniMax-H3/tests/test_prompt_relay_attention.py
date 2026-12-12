@@ -36,7 +36,6 @@ def make_state(mode="hard", zero_penalty=False):
             ),
             "mode": mode,
             "sigma": 1.0,
-            "interval_expansion": 0,
         }
     )
     return AttentionState(
@@ -164,10 +163,11 @@ class PromptRelayAttentionTests(unittest.TestCase):
             }
         )
         schedule = resolve_schedule(config, 8)
-        frames = torch.arange(8)
+        frames = torch.arange(10)
         actual = _segment_costs(frames, schedule, device=torch.device("cpu"))
-        expected = torch.relu((frames.float() - 4).abs() - 2).square() / 2
+        expected = torch.relu((frames.float() - 4).abs() - 4).square() / 2
         torch.testing.assert_close(actual[:, 0], expected)
+        self.assertGreater(actual[9, 0].item(), 0.0)
 
     def test_non_video_queries_keep_native_attention(self):
         torch.manual_seed(7)

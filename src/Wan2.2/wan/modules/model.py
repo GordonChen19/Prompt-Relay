@@ -20,18 +20,13 @@ def prompt_relay_attention(
     v,
     segments,
     query_token_offset=0,
-    chunk_size=128,
     temporal_penalty=None,
     context_lens=None,
 ):
     """Use FlashAttention and merge segment-penalized groups by their LSEs."""
 
-    if type(chunk_size) is not int or chunk_size <= 0:
-        raise ValueError("chunk_size must be a positive integer")
-
-    batch_size, query_length, num_heads, head_dim = q.shape
+    batch_size, query_length, num_heads, _ = q.shape
     context_length = k.shape[1]
-    scale = 1.0 / math.sqrt(head_dim)
     if temporal_penalty is None:
         temporal_penalty = build_temporal_penalty(
             segments,
@@ -62,25 +57,13 @@ def prompt_relay_attention(
     if int(local_key_indices.min()) < 0 or int(local_key_indices.max()) >= context_length:
         raise ValueError("A Prompt Relay token index is outside the text context")
 
-    # Keep the previous exact chunked implementation as a fallback when
-    # FlashAttention is unavailable. The normal path below uses FlashAttention
-    # for every key group and does not manually chunk queries.
     if not (
         getattr(attention_ops, "FLASH_ATTN_2_AVAILABLE", False)
         or getattr(attention_ops, "FLASH_ATTN_3_AVAILABLE", False)
     ):
-        qh, kh, vh = (tensor.transpose(1, 2) for tensor in (q, k, v))
-        output = torch.empty_like(qh)
-        for start in range(0, query_length, chunk_size):
-            end = min(start + chunk_size, query_length)
-            logits = torch.matmul(qh[:, :, start:end], kh.transpose(-2, -1)) * scale
-            logits = logits.float() - temporal_penalty[start:end][None, None]
-            if context_lens is not None:
-                key_valid = torch.arange(context_length, device=q.device)[None, :] < context_lens.to(q.device)[:, None]
-                logits = logits.masked_fill(~key_valid[:, None, None, :], -torch.inf)
-            probabilities = torch.softmax(logits, dim=-1).to(vh.dtype)
-            output[:, :, start:end] = torch.matmul(probabilities, vh)
-        return output.transpose(1, 2)
+        raise RuntimeError(
+            "Wan Prompt Relay grouped attention requires FlashAttention 2 or 3"
+        )
 
     local_mask = torch.zeros(context_length, device=q.device, dtype=torch.bool)
     local_mask[local_key_indices] = True
@@ -326,7 +309,6 @@ class WanCrossAttention(WanSelfAttention):
         prompt_relay_segments=None,
         query_token_offset=0,
         prompt_relay_temporal_penalty=None,
-        prompt_relay_query_chunk_size=128,
     ):
         r"""
         Args:
@@ -353,7 +335,6 @@ class WanCrossAttention(WanSelfAttention):
                 v,
                 prompt_relay_segments,
                 query_token_offset=query_token_offset,
-                chunk_size=prompt_relay_query_chunk_size,
                 temporal_penalty=prompt_relay_temporal_penalty,
                 context_lens=context_lens,
             )
@@ -412,7 +393,6 @@ class WanAttentionBlock(nn.Module):
         prompt_relay_segments=None,
         prompt_relay_query_token_offset=0,
         prompt_relay_temporal_penalty=None,
-        prompt_relay_query_chunk_size=128,
     ):
         r"""
         Args:
@@ -446,7 +426,6 @@ class WanAttentionBlock(nn.Module):
                 prompt_relay_segments=prompt_relay_segments,
                 query_token_offset=prompt_relay_query_token_offset,
                 prompt_relay_temporal_penalty=prompt_relay_temporal_penalty,
-                prompt_relay_query_chunk_size=prompt_relay_query_chunk_size,
             )
             y = self.ffn(
                 self.norm2(x).float() * (1 + e[4].squeeze(2)) + e[3].squeeze(2))
@@ -614,7 +593,6 @@ class WanModel(ModelMixin, ConfigMixin):
         seq_len,
         y=None,
         prompt_relay_segments=None,
-        prompt_relay_query_chunk_size=128,
     ):
         r"""
         Forward pass through the diffusion model
@@ -699,7 +677,6 @@ class WanModel(ModelMixin, ConfigMixin):
             prompt_relay_segments=prompt_relay_segments,
             prompt_relay_query_token_offset=0,
             prompt_relay_temporal_penalty=prompt_relay_temporal_penalty,
-            prompt_relay_query_chunk_size=prompt_relay_query_chunk_size,
         )
 
         for block in self.blocks:

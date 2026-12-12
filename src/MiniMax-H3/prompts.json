@@ -1,13 +1,14 @@
 {
   "mode": "gaussian",
+  "sigma": 1,
+  "inner_window_offset": 4,
   "global_prompt": "A cinematic sequence filmed in a single continuous shot, with fluid camera movement and no cuts or abrupt transitions.",
   "local_prompts": [
     "The camera tracks a young boy and girl running together in a sunny park.",
-    "The camera tilts upward from the children until the sky and white clouds completely fill the frame.",
-    "The camera tilts downward from the sky to reveal a boy and girl teenager walking together with school backpacks.",
-    "The camera tilts upward from the teenagers until the sky and white clouds completely fill the frame.",
-    "The camera tilts downward from the sky to reveal a male and female adult, wearing a black suit and white wedding dress while riding in a car."
-  ],
-  "interval_expansion": 4
+    "The camera gradually tilts upward from the running children in one smooth, continuous movement. The children and surrounding landscape progressively move downward and out of the frame, until the blue sky and white clouds completely fill the view.",
+    "The camera smoothly tilts downward with large amplitude at a slow, steady speed, gradually bringing the horizon and the two teenagers into view from the bottom of the frame.",
+    "The camera smoothly tilts upward from the walking teenagers at a steady speed. The teenagers and surrounding landscape gradually move downward and out of the frame as the blue sky and white clouds fill the view. The upward motion gradually decelerates before smoothly reversing into a downward tilt.",
+    "The camera continues its smooth downward tilt from the blue sky and white clouds at a steady speed. The clouds gradually move upward and out of the frame as the horizon and road progressively come into view from below, revealing an adult couple riding together in a wedding car. The man wears a black suit, and the woman wears a white wedding dress. The camera smoothly settles on the couple, maintaining the same uninterrupted shot."
+  ]
 }
 

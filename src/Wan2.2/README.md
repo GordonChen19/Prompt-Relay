@@ -489,7 +489,7 @@ JSON may provide the first-frame image path for convenience:
 {
   "global_prompt": "A continuous shot.",
   "mode": "gaussian",
-  "interval_expansion": 2,
+  "inner_window_offset": 0,
   "local_prompts": ["First event.", "Second event."],
   "frame_intervals": [[0, 10], [10, 21]],
   "images": ["start.png"],
@@ -503,10 +503,11 @@ anchors. You can instead pass the ordinary `--image` argument. Prompt Relay
 modifies only text cross-attention, while
 video self-attention, I2V conditioning, CFG, and scheduler updates retain the
 standard Wan2.2 behavior. Relative image paths are resolved beside the JSON
-file. The Gaussian Prompt Relay default remains `sigma: 0.932`.
-Every resolved prompt interval is expanded by two latent frames on each side by
-default and clamped to the video timeline. Set `interval_expansion` to any
-non-negative integer, or to `0` for the previous unexpanded intervals.
+file. The Gaussian Prompt Relay default remains `sigma: 0.932`. Intervals are
+used exactly as provided or allocated, without expansion.
+The optional non-negative integer `inner_window_offset` is subtracted from the
+Gaussian zero-penalty window radius; its default is `0`. Set it to `2` to use
+the former two-frame shrinkage. It does not affect hard mode.
 
 ## Citation
 If you find our work helpful, please cite us.

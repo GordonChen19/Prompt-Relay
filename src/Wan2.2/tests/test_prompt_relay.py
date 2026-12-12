@@ -58,7 +58,27 @@ def load_model_module_for_tests():
     modeling_utils.ModelMixin = ModelMixin
 
     attention = types.ModuleType(f"{package_name}.modules.attention")
-    attention.flash_attention = lambda *args, **kwargs: None
+    attention.FLASH_ATTN_2_AVAILABLE = True
+    attention.FLASH_ATTN_3_AVAILABLE = False
+
+    def fake_flash_attention(q, k, v, *, k_lens=None, return_lse=False, **kwargs):
+        q_heads, k_heads, v_heads = (
+            tensor.transpose(1, 2).float() for tensor in (q, k, v)
+        )
+        scores = torch.matmul(q_heads, k_heads.transpose(-2, -1))
+        scores = scores / q.shape[-1] ** 0.5
+        if k_lens is not None:
+            key_valid = (
+                torch.arange(k.shape[1], device=k.device)[None, :]
+                < k_lens.to(k.device)[:, None]
+            )
+            scores = scores.masked_fill(~key_valid[:, None, None], -torch.inf)
+        lse = torch.logsumexp(scores, dim=-1).transpose(1, 2)
+        output = torch.matmul(torch.softmax(scores, dim=-1), v_heads)
+        output = output.transpose(1, 2).to(q.dtype)
+        return (output, lse) if return_lse else output
+
+    attention.flash_attention = fake_flash_attention
 
     module_path = Path(__file__).parents[1] / "wan" / "modules" / "model.py"
     spec = importlib.util.spec_from_file_location(
@@ -126,7 +146,6 @@ class PromptRelayConfigTests(unittest.TestCase):
                 "global_prompt": "g",
                 "local_prompts": ["a", "b"],
                 "frame_intervals": [[0, 3], [2, 5]],
-                "interval_expansion": 0,
             }
         )
         segments, full_prompt = build_prompt_relay_segments(
@@ -158,7 +177,6 @@ class PromptRelayConfigTests(unittest.TestCase):
             "segment_lengths": [2, 3],
             "mode": "GAUSSIAN",
             "sigma": 0.5,
-            "interval_expansion": 0,
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prompts.json"
@@ -200,7 +218,6 @@ class PromptRelayConfigTests(unittest.TestCase):
             {
                 "global_prompt": "Global",
                 "local_prompts": ["one", "two", "three", "four"],
-                "interval_expansion": 0,
             }
         )
         self.assertEqual(
@@ -246,7 +263,6 @@ class PromptRelayConfigTests(unittest.TestCase):
                 "global_prompt": "Global",
                 "local_prompts": ["one", "two", "three"],
                 "frame_intervals": [[0, 7], [3, 8], [8, 21]],
-                "interval_expansion": 0,
             }
         )
         self.assertEqual(
@@ -254,7 +270,7 @@ class PromptRelayConfigTests(unittest.TestCase):
             ((0, 7), (3, 8), (8, 21)),
         )
 
-    def test_interval_expansion_defaults_to_two_and_clamps_boundaries(self):
+    def test_explicit_intervals_are_not_expanded(self):
         config = PromptRelayConfig.from_mapping(
             {
                 "global_prompt": "Global",
@@ -262,35 +278,10 @@ class PromptRelayConfigTests(unittest.TestCase):
                 "frame_intervals": [[0, 8], [8, 14], [14, 21]],
             }
         )
-        self.assertEqual(config.interval_expansion, 2)
         self.assertEqual(
             config.frame_intervals(21),
-            ((0, 10), (6, 16), (12, 21)),
+            ((0, 8), (8, 14), (14, 21)),
         )
-
-    def test_interval_expansion_is_configurable(self):
-        config = PromptRelayConfig.from_mapping(
-            {
-                "global_prompt": "Global",
-                "local_prompts": ["one", "two"],
-                "frame_intervals": [[0, 8], [8, 16]],
-                "interval_expansion": 3,
-            }
-        )
-        self.assertEqual(config.frame_intervals(16), ((0, 11), (5, 16)))
-
-    def test_rejects_invalid_interval_expansion(self):
-        for value in (-1, 1.5, True):
-            with self.subTest(value=value), self.assertRaisesRegex(
-                ValueError, "interval_expansion"
-            ):
-                PromptRelayConfig.from_mapping(
-                    {
-                        "global_prompt": "Global",
-                        "local_prompts": ["one"],
-                        "interval_expansion": value,
-                    }
-                )
 
     def test_rejects_intervals_beyond_latent_timeline(self):
         config = PromptRelayConfig.from_mapping(
@@ -317,29 +308,6 @@ class PromptRelayConfigTests(unittest.TestCase):
 
 @unittest.skipUnless(TORCH_AVAILABLE, "PyTorch is not installed")
 class TemporalPenaltyTests(unittest.TestCase):
-    def test_attention_rejects_nonpositive_chunk_size(self):
-        model = load_model_module_for_tests()
-        q = torch.randn(1, 2, 1, 4)
-        k = torch.randn(1, 2, 1, 4)
-        v = torch.randn(1, 2, 1, 4)
-        segment = PromptRelaySegment(
-            frame_start=0,
-            frame_end=1,
-            token_indices=(1,),
-            tokens_per_frame=1,
-            mode="hard",
-            sigma=1.0,
-        )
-
-        with self.assertRaisesRegex(ValueError, "positive integer"):
-            model.prompt_relay_attention(
-                q,
-                k,
-                v,
-                (segment,),
-                chunk_size=0,
-            )
-
     def test_precomputed_penalty_preserves_attention_result(self):
         model = load_model_module_for_tests()
         torch.manual_seed(7)
@@ -370,7 +338,6 @@ class TemporalPenaltyTests(unittest.TestCase):
             v,
             segments,
             query_token_offset=query_token_offset,
-            chunk_size=2,
         )
         precomputed = model.prompt_relay_attention(
             q,
@@ -378,7 +345,6 @@ class TemporalPenaltyTests(unittest.TestCase):
             v,
             segments,
             query_token_offset=query_token_offset,
-            chunk_size=3,
             temporal_penalty=penalty,
         )
 
@@ -456,11 +422,37 @@ class TemporalPenaltyTests(unittest.TestCase):
             sigma=1.0,
         )
         penalty = build_temporal_penalty(
-            (segment,), 8, 3, device=torch.device("cpu")
+            (segment,), 10, 3, device=torch.device("cpu")
         )
         self.assertEqual(penalty[4, 1].item(), 0.0)
-        self.assertGreater(penalty[0, 1].item(), 0.0)
-        self.assertLess(penalty[0, 1].item(), 1e9)
+        self.assertGreater(penalty[9, 1].item(), 0.0)
+        self.assertLess(penalty[9, 1].item(), 1e9)
+
+    def test_inner_window_offset_is_configurable(self):
+        class TokenIds(list):
+            def tolist(self):
+                return list(self)
+
+        class CharacterTokenizer:
+            def __call__(self, text, **kwargs):
+                return [TokenIds(ord(character) for character in text)]
+
+        config = PromptRelayConfig.from_mapping(
+            {
+                "global_prompt": "Global",
+                "local_prompts": ["event"],
+                "frame_intervals": [[0, 8]],
+                "inner_window_offset": 2,
+            }
+        )
+        segments, _ = build_prompt_relay_segments(
+            tokenizer=CharacterTokenizer(),
+            relay_config=config,
+            latent_frames=8,
+            tokens_per_frame=1,
+            text_len=64,
+        )
+        self.assertEqual(segments[0].inner_window, 2)
 
 
 if __name__ == "__main__":

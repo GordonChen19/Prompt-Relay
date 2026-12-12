@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 SUITE="${1:-../../evaluation_prompts_truncated.json}"
-PROMPT_DIR="prompts/gaussian_exp3"
-OUTPUT_DIR="outputs/gaussian_exp3"
+PROMPT_DIR="prompts/gaussian_no_expansion"
+OUTPUT_DIR="outputs/gaussian_no_expansion"
 WAN_PYTHON="${WAN_PYTHON:-$HOME/.conda/envs/LAVA/bin/python}"
 
 mkdir -p "$PROMPT_DIR" "$OUTPUT_DIR"
@@ -28,11 +28,10 @@ for original in entries:
         raise ValueError(f"{entry.get('id')}: expected exactly 3 local prompts")
     entry["mode"] = "gaussian"
     entry["sigma"] = 0.932
-    entry["interval_expansion"] = 3
     path = prompt_dir / f"{entry['id']}.json"
     path.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-print(f"Prepared {len(entries)} Wan2.2 prompts with Gaussian expansion=3")
+print(f"Prepared {len(entries)} Wan2.2 prompts with fixed intervals")
 PY
 
 prompt_args=()
@@ -48,7 +47,7 @@ for number in $(seq 1 20); do
 done
 
 if (( ${#prompt_args[@]} == 0 )); then
-    echo "All Wan2.2 Gaussian expansion=3 videos already exist."
+    echo "All Wan2.2 Gaussian fixed-interval videos already exist."
     exit 0
 fi
 
@@ -63,7 +62,6 @@ PYTORCH_ALLOC_CONF=expandable_segments:True \
     --frame_num 129 \
     --ckpt_dir "$HOME/Wan2.2-T2V-A14B" \
     --prompt_mode relay \
-    --query_chunk_size 64 \
     --sample_steps 40 \
     --sample_shift 12 \
     --base_seed 48216 \
@@ -74,4 +72,4 @@ PYTORCH_ALLOC_CONF=expandable_segments:True \
     --output_dir "$OUTPUT_DIR" \
     "${prompt_args[@]}"
 
-echo "Wan2.2 Gaussian expansion=3 suite completed: $OUTPUT_DIR"
+echo "Wan2.2 Gaussian fixed-interval suite completed: $OUTPUT_DIR"

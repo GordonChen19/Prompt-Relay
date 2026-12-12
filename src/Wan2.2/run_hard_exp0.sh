@@ -31,14 +31,13 @@ for original in entries:
         raise ValueError(f"{entry.get('id')}: expected exactly 3 local prompts")
     entry["mode"] = "hard"
     entry["sigma"] = 0.932
-    entry["interval_expansion"] = 0
     path = prompt_dir / f"{entry['id']}.json"
     path.write_text(
         json.dumps(entry, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
-print(f"Prepared {len(entries)} Wan2.2 prompts with hard masking and expansion=0")
+print(f"Prepared {len(entries)} Wan2.2 prompts with hard masking and fixed intervals")
 PY
 
 prompt_args=()
@@ -54,7 +53,7 @@ for number in $(seq 1 20); do
 done
 
 if (( ${#prompt_args[@]} == 0 )); then
-    echo "All Wan2.2 hard masking expansion=0 videos already exist."
+    echo "All Wan2.2 hard-mask fixed-interval videos already exist."
     exit 0
 fi
 
@@ -69,7 +68,6 @@ PYTORCH_ALLOC_CONF=expandable_segments:True \
     --frame_num 129 \
     --ckpt_dir "$HOME/Wan2.2-T2V-A14B" \
     --prompt_mode relay \
-    --query_chunk_size 64 \
     --sample_steps 40 \
     --sample_shift 12 \
     --base_seed 48216 \
@@ -80,4 +78,4 @@ PYTORCH_ALLOC_CONF=expandable_segments:True \
     --output_dir "$OUTPUT_DIR" \
     "${prompt_args[@]}"
 
-echo "Wan2.2 hard masking expansion=0 suite completed: $OUTPUT_DIR"
+echo "Wan2.2 hard-mask fixed-interval suite completed: $OUTPUT_DIR"

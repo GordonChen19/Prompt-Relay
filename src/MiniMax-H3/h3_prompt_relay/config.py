@@ -22,7 +22,7 @@ class PromptRelayConfig:
     explicit_frame_intervals: tuple[tuple[int, int], ...] = ()
     mode: str = "gaussian"
     sigma: float = 0.932
-    interval_expansion: int = 2
+    inner_window_offset: int = 0
 
     @classmethod
     def from_json(cls, path: str | Path) -> "PromptRelayConfig":
@@ -48,7 +48,7 @@ class PromptRelayConfig:
         frame_intervals = data.get("frame_intervals", ())
         mode = data.get("mode", "gaussian")
         sigma = data.get("sigma", 0.932)
-        interval_expansion = data.get("interval_expansion", 2)
+        inner_window_offset = data.get("inner_window_offset", 0)
 
         if not isinstance(global_prompt, str) or not global_prompt.strip():
             raise ValueError("global_prompt must be a non-empty string")
@@ -136,12 +136,11 @@ class PromptRelayConfig:
         if not math.isfinite(float(sigma)) or float(sigma) <= 0:
             raise ValueError("sigma must be a positive finite number")
         if (
-            isinstance(interval_expansion, bool)
-            or not isinstance(interval_expansion, int)
-            or interval_expansion < 0
+            isinstance(inner_window_offset, bool)
+            or not isinstance(inner_window_offset, int)
+            or inner_window_offset < 0
         ):
-            raise ValueError("interval_expansion must be a non-negative integer")
-
+            raise ValueError("inner_window_offset must be a non-negative integer")
         return cls(
             global_prompt=global_prompt.strip(),
             local_prompts=normalized_prompts,
@@ -149,7 +148,7 @@ class PromptRelayConfig:
             explicit_frame_intervals=normalized_intervals,
             mode=mode.lower(),
             sigma=float(sigma),
-            interval_expansion=interval_expansion,
+            inner_window_offset=inner_window_offset,
         )
 
     @property
@@ -205,11 +204,7 @@ class PromptRelayConfig:
                 for index in range(len(self.local_prompts))
             )
 
-        expansion = self.interval_expansion
-        return tuple(
-            (max(0, start - expansion), min(internal_frames, end + expansion))
-            for start, end in intervals
-        )
+        return intervals
 
     def to_mapping(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -217,7 +212,7 @@ class PromptRelayConfig:
             "local_prompts": list(self.local_prompts),
             "mode": self.mode,
             "sigma": self.sigma,
-            "interval_expansion": self.interval_expansion,
+            "inner_window_offset": self.inner_window_offset,
         }
         if self.explicit_frame_intervals:
             data["frame_intervals"] = [
@@ -245,7 +240,8 @@ def resolve_schedule(
         intervals=intervals,
         midpoints=tuple((start + end) // 2 for start, end in intervals),
         inner_windows=tuple(
-            (end - start) // 2 - 2 for start, end in intervals
+            (end - start) // 2 - config.inner_window_offset
+            for start, end in intervals
         ),
         mode=config.mode,
         sigma=config.sigma,

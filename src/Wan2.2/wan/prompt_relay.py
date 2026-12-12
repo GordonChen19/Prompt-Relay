@@ -28,7 +28,7 @@ class PromptRelayConfig:
     image_indices: tuple[int, ...] = ()
     mode: str = "gaussian"
     sigma: float = 0.932
-    interval_expansion: int = 2
+    inner_window_offset: int = 0
 
     @classmethod
     def from_json(cls, path: str | Path) -> "PromptRelayConfig":
@@ -59,7 +59,7 @@ class PromptRelayConfig:
         image_indices = data.get("image_index", ())
         mode = data.get("mode", "gaussian")
         sigma = data.get("sigma", 0.932)
-        interval_expansion = data.get("interval_expansion", 2)
+        inner_window_offset = data.get("inner_window_offset", 0)
 
         if not isinstance(global_prompt, str) or not global_prompt.strip():
             raise ValueError("global_prompt must be a non-empty string")
@@ -205,12 +205,11 @@ class PromptRelayConfig:
         if not math.isfinite(float(sigma)) or float(sigma) <= 0:
             raise ValueError("sigma must be a positive finite number")
         if (
-            isinstance(interval_expansion, bool)
-            or not isinstance(interval_expansion, int)
-            or interval_expansion < 0
+            isinstance(inner_window_offset, bool)
+            or not isinstance(inner_window_offset, int)
+            or inner_window_offset < 0
         ):
-            raise ValueError("interval_expansion must be a non-negative integer")
-
+            raise ValueError("inner_window_offset must be a non-negative integer")
         return cls(
             global_prompt=global_prompt.strip(),
             local_prompts=normalized_prompts,
@@ -222,7 +221,7 @@ class PromptRelayConfig:
             image_indices=normalized_image_indices,
             mode=mode.lower(),
             sigma=float(sigma),
-            interval_expansion=interval_expansion,
+            inner_window_offset=inner_window_offset,
         )
 
     @property
@@ -281,11 +280,7 @@ class PromptRelayConfig:
                 for index in range(len(self.local_prompts))
             )
 
-        expansion = self.interval_expansion
-        return tuple(
-            (max(0, start - expansion), min(latent_frames, end + expansion))
-            for start, end in intervals
-        )
+        return intervals
 
 
 @dataclass(frozen=True)
@@ -298,6 +293,7 @@ class PromptRelaySegment:
     tokens_per_frame: int
     mode: str
     sigma: float
+    inner_window_offset: int = 0
 
     @property
     def midpoint(self) -> int:
@@ -305,7 +301,10 @@ class PromptRelaySegment:
 
     @property
     def inner_window(self) -> int:
-        return (self.frame_end - self.frame_start) // 2 - 2
+        return (
+            (self.frame_end - self.frame_start) // 2
+            - self.inner_window_offset
+        )
 
 
 def build_prompt_relay_segments(
@@ -360,6 +359,7 @@ def build_prompt_relay_segments(
             tokens_per_frame=tokens_per_frame,
             mode=relay_config.mode,
             sigma=relay_config.sigma,
+            inner_window_offset=relay_config.inner_window_offset,
         )
         for (frame_start, frame_end), token_indices in zip(
             intervals,

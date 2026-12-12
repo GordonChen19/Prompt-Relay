@@ -50,7 +50,7 @@ class I2VPromptRelayStructureTests(unittest.TestCase):
         self.assertIn("context=[contexts[0]]", source)
         self.assertIn("context=[null_contexts[0]]", source)
 
-    def test_generate_accepts_relay_config_and_query_chunk_size(self):
+    def test_generate_accepts_relay_config_without_chunk_size_parameter(self):
         wan_i2v = next(
             node
             for node in TREE.body
@@ -65,7 +65,7 @@ class I2VPromptRelayStructureTests(unittest.TestCase):
 
         self.assertIn("prompt_relay_config", argument_names)
         self.assertIn("prompt_filepath", argument_names)
-        self.assertIn("query_chunk_size", argument_names)
+        self.assertNotIn("query_chunk_size", argument_names)
         self.assertNotIn("multiframe_kv_attention_scale", argument_names)
 
     def test_i2v_uses_only_standard_first_frame_conditioning(self):
@@ -133,7 +133,7 @@ class I2VPromptRelayStructureTests(unittest.TestCase):
 
     def test_distributed_prompt_relay_routing_is_preserved(self):
         self.assertIn("prompt_relay_segments=None", SP_SOURCE)
-        self.assertIn("prompt_relay_query_chunk_size=128", SP_SOURCE)
+        self.assertNotIn("prompt_relay_query_chunk_size", SP_SOURCE)
         self.assertIn("prompt_relay_query_token_offset", SP_SOURCE)
         self.assertIn("build_temporal_penalty", SP_SOURCE)
         self.assertIn("prompt_relay_segments=prompt_relay_segments", SP_SOURCE)
