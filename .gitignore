@@ -5,3 +5,4 @@ pdftopng.py
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/src/MiniMax-H3/
